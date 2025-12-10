@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>One-Room Boss Fight — HTML5 (Expanded)</title>
+<style>
+  :root{--bg:#061022;--arena:#0d1622;--player:#66e0a3;--boss:#ff6b6b;--ui:#cbd5e1}
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,var(--bg),#01101a);font-family:Inter,system-ui,Segoe UI,Arial}
+  .container{display:flex;align-items:center;justify-content:center;height:100%;}
+  canvas{background:radial-gradient(circle at 30% 20%, #122034, #07111a 40%);box-shadow:0 10px 40px rgba(0,0,0,.6);border-radius:10px}
+  .ui{position:absolute;left:20px;top:20px;color:var(--ui);}
+  .controls{position:absolute;right:20px;top:20px;color:var(--ui);text-align:right;}
+  .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  .panel{background:rgba(4,6,10,0.7);border:1px solid rgba(255,255,255,0.05);padding:18px 26px;border-radius:8px;color:var(--ui);backdrop-filter: blur(6px)}
+  button {background:linear-gradient(180deg,#3b82f6,#2563eb);border:none;padding:10px 14px;border-radius:8px;color:white;font-weight:600;cursor:pointer}
+  .small{font-size:13px;opacity:.95}
+</style>
+</head>
+<body>
+<div class="container">
+  <canvas id="game" width="980" height="640"></canvas>
+</div>
+<div class="ui">
+  <div id="bossUI" style="margin-bottom:8px">
+    <div style="font-weight:700">Boss</div>
+    <div id="bossBar" style="width:420px;height:12px;background:#23313f;border-radius:6px;overflow:hidden;margin-top:6px">
+      <div id="bossBarFill" style="height:100%;background:linear-gradient(90deg,#ff6b6b,#ffb86b);width:100%"></div>
+    </div>
+  </div>
+  <div>
+    <div style="font-weight:700">Player</div>
+    <div style="display:flex;gap:8px;align-items:center;margin-top:6px">
+      <div id="playerBar" style="width:200px;height:10px;background:#23313f;border-radius:6px;overflow:hidden">
+        <div id="playerBarFill" style="height:100%;background:linear-gradient(90deg,#66e0a3,#34d399);width:100%"></div>
+      </div>
+      <div id="playerHP" class="small">100</div>
+    </div>
+    <div style="margin-top:6px;font-size:12px;color:rgba(255,255,255,0.7)">Jump height: <span id="playerZ">0</span></div>
+  </div>
+</div>
+<div class="controls">
+  <div class="panel small">
+    <div style="font-weight:700">Controls</div>
+    <div style="margin-top:6px">WASD — Move &nbsp; • &nbsp; Mouse — Aim & Shoot &nbsp; • &nbsp; Space — Jump &nbsp; • &nbsp; E — Melee Slash &nbsp; • &nbsp; Shift — Dodge (dash)</div>
+    <div style="margin-top:8px;opacity:.9">Goal: Defeat the boss in one arena. Use jump to avoid ground attacks; dash for short invulnerability.</div>
+  </div>
+</div>
+<div id="overlay" class="overlay"></div>
+<script>
+/*
+  Expanded One-Room Boss Fight
+  - Top-down 2D arena using Canvas
+  - Player: move with WASD, aim with mouse, shoot with left click, jump with Space, melee with E, dodge with Shift
+  - Jump creates verticality: some boss attacks are ground-based and can be avoided by jumping
+  - Boss: 4 phases with varied patterns, more HP, more complex behavior
+*/
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+const rand = (a,b)=>a + Math.random()*(b-a);
+
+// Audio tiny helper
+class SFX {
+  static beep(freq, duration=0.08, type='sine', gain=0.05) {
+    try {
+      const ac = new (window.AudioContext||window.webkitAudioContext)();
+      const o = ac.createOscillator(); const g = ac.createGain();
+      o.type = type; o.frequency.value = freq; g.gain.value = 0.0001; o.connect(g); g.connect(ac.destination); o.start();
+      g.gain.linearRampToValueAtTime(gain, ac.currentTime + 0.01);
+      g.gain.linearRampToValueAtTime(0.0001, ac.currentTime + duration);
+      o.stop(ac.currentTime + duration + 0.02);
+    } catch(e){}
+  }
+}
+
+let mouse = {x:W/2,y:H/2,down:false};
+let keys = {};
+let bullets = [];
+let particles = [];
+let lastTime = 0;
+let gameState = 'playing';
+
+// Player with verticality
+const player = {
+  x: W/2, y: H - 130, r: 14, speed: 240, hp: 120, maxHp:120,
+  dir: {x:0,y:0},
+  shootCooldown: 0, meleeCooldown:0, dodgeCooldown:0, dodging:false, dodgeTimer:0,
+  z: 0, vz:0, onGround:true, jumpPower: 320, gravity: 800
+};
+
+// Boss - bigger
+const boss = {
+  x: W/2, y: 140, r: 56, hp: 900, maxHp:900,
+  phase: 1, timer: 0, state: 'idle', attackTimer: 0
+};
+
+const arena = {x:70,y:60,w:W-140,h:H-120,innerR:18};
+
+canvas.addEventListener('mousemove', e=>{
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+});
+canvas.addEventListener('mousedown', e=>{mouse.down=true});
+canvas.addEventListener('mouseup', e=>{mouse.down=false});
+window.addEventListener('keydown', e=>{keys[e.key.toLowerCase()] = true; if(e.key===' '){e.preventDefault();}});
+window.addEventListener('keyup', e=>{keys[e.key.toLowerCase()] = false});
+
+function spawnBullet(x,y,vx,vy,opts={color:'#fff',r:6,team:'enemy',life:6,dmg:12,ground:false,homing:false,static:false}){
+  bullets.push({...opts,x,y,vx,vy,age:0});
+}
+function spawnParticle(x,y, vx,vy, life, col){ particles.push({x,y,vx,vy,life,age:0,col}) }
+
+// Player update with jump
+function playerUpdate(dt){
+  let mx = 0, my = 0;
+  if(keys['w']) my -= 1; if(keys['s']) my += 1; if(keys['a']) mx -= 1; if(keys['d']) mx += 1;
+  const len = Math.hypot(mx,my) || 1;
+  const sp = player.speed * dt;
+  player.x += (mx/len) * sp; player.y += (my/len) * sp;
+  player.x = clamp(player.x, arena.x + player.r + arena.innerR, arena.x + arena.w - player.r - arena.innerR);
+  player.y = clamp(player.y, arena.y + player.r + arena.innerR, arena.y + arena.h - player.r - arena.innerR);
+
+  const angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  player.dir.x = Math.cos(angle); player.dir.y = Math.sin(angle);
+
+  player.shootCooldown = Math.max(0, player.shootCooldown - dt);
+  if(mouse.down && player.shootCooldown <= 0){
+    const speed = 620; const vx = Math.cos(angle)*speed; const vy = Math.sin(angle)*speed;
+    spawnBullet(player.x + Math.cos(angle)*player.r, player.y + Math.sin(angle)*player.r, vx, vy, {team:'player',color:'#a7f3d0',r:6,life:2.4,dmg:16,ground:false});
+    player.shootCooldown = 0.14; SFX.beep(900, 0.04, 'square', 0.02);
+  }
+
+  // Melee mapped to 'e'
+  player.meleeCooldown = Math.max(0, player.meleeCooldown - dt);
+  if(keys['e'] && player.meleeCooldown <= 0){
+    const aoe = 56; const base = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+    const fr = 8; for(let i=0;i<fr;i++){ const a = base + (i/(fr-1)-0.5)*(Math.PI/2.8); spawnBullet(player.x + Math.cos(a)*12, player.y + Math.sin(a)*12, 0,0, {team:'player',color:'#fef08a',r:16,life:0.06,dmg:36,ground:false}); }
+    player.meleeCooldown = 0.6; SFX.beep(640,0.06,'sine',0.06);
+  }
+
+  // Dodge
+  player.dodgeCooldown = Math.max(0, player.dodgeCooldown - dt);
+  if(keys['shift'] && player.dodgeCooldown <= 0 && !player.dodging){ player.dodging = true; player.dodgeTimer = 0.22; player.dodgeCooldown = 1.2; player.x += player.dir.x*40; player.y += player.dir.y*40; for(let i=0;i<12;i++) spawnParticle(player.x, player.y, (Math.random()-0.5)*80, (Math.random()-0.5)*80, 0.6, 'rgba(150,240,200,0.12)'); SFX.beep(1400,0.04,'sine',0.04); }
+  if(player.dodging){ player.dodgeTimer -= dt; if(player.dodgeTimer <= 0) player.dodging=false; }
+
+  // Jump mechanics (space)
+  if(keys[' '] && player.onGround){ player.vz = -player.jumpPower; player.onGround=false; SFX.beep(1000,0.04,'triangle',0.04); }
+  // integrate vertical
+  player.vz += player.gravity * dt; player.z += player.vz * dt; if(player.z >= 0){ player.z = 0; player.vz = 0; player.onGround = true; }
+}
+
+// Boss with extra phases and patterns
+function bossUpdate(dt){
+  boss.timer += dt; boss.attackTimer += dt;
+  const hpPercent = boss.hp / boss.maxHp;
+  let newPhase = boss.phase;
+  if(hpPercent < 0.75) newPhase = Math.max(newPhase,2);
+  if(hpPercent < 0.5) newPhase = Math.max(newPhase,3);
+  if(hpPercent < 0.25) newPhase = Math.max(newPhase,4);
+  boss.phase = newPhase;
+
+  if(boss.phase === 1){
+    // Gentle rotating bursts
+    if(boss.attackTimer > 1.6){ boss.attackTimer=0; const shots=10; const base=boss.timer*1.6; for(let i=0;i<shots;i++){ const a=(i/shots)*Math.PI*2 + base; const s=180+Math.random()*60; spawnBullet(boss.x+Math.cos(a)*boss.r, boss.y+Math.sin(a)*boss.r, Math.cos(a)*s, Math.sin(a)*s, {color:'#ffc4c4',r:6,team:'enemy',life:6,dmg:12,ground:false}); } SFX.beep(260,0.08,'sawtooth',0.06); }
+    boss.x += Math.sin(boss.timer*0.4)*10*dt*4;
+  }
+  else if(boss.phase === 2){
+    // targeted volleys and periodic ground slam
+    if(boss.attackTimer > 1.2){ boss.attackTimer=0; const dx=player.x-boss.x, dy=player.y-boss.y; const a=Math.atan2(dy,dx); for(let k=-2;k<=2;k++){ const aa=a + k*0.09; spawnBullet(boss.x+Math.cos(aa)*boss.r, boss.y+Math.sin(aa)*boss.r, Math.cos(aa)*380, Math.sin(aa)*380, {color:'#ff9c9c',r:7,team:'enemy',life:5.5,dmg:14,ground:false}); } SFX.beep(340,0.05,'triangle',0.03); }
+    if(Math.random() < dt*0.16){ // charge
+      boss.state='charge'; boss.chargeT=0; boss.chargeDir={x:(player.x-boss.x), y:(player.y-boss.y)}; const L=Math.hypot(boss.chargeDir.x,boss.chargeDir.y)||1; boss.chargeDir.x/=L; boss.chargeDir.y/=L; SFX.beep(180,0.3,'sine',0.08);
+    }
+    if(boss.state==='charge'){ boss.chargeT += dt; boss.x += boss.chargeDir.x * (240 + boss.chargeT*200) * dt; boss.y += boss.chargeDir.y * (240 + boss.chargeT*200) * dt; if(boss.chargeT > 0.5) boss.state='idle'; }
+  }
+  else if(boss.phase === 3){
+    // ground slam rings that are ground-only; also drop mines
+    if(boss.attackTimer > 1.4){ boss.attackTimer = 0; // slam
+      SFX.beep(220,0.16,'sawtooth',0.08);
+      // announce and then spawn ring after short delay using particles
+      const ringCount = 18; const base = boss.timer;
+      for(let i=0;i<ringCount;i++){ const a = (i/ringCount)*Math.PI*2; setTimeout(()=>{
+        // spawn ground pulse bullets that are ground only
+        for(let r=1;r<=6;r++){
+          const sp = 80 + r*40; spawnBullet(boss.x + Math.cos(a)*boss.r, boss.y + Math.sin(a)*boss.r, Math.cos(a)*sp, Math.sin(a)*sp, {color:'#ffbfbf',r:10,team:'enemy',life:0.9 + r*0.28,dmg:18,ground:true});
+        }
+      }, 240 + i*12);
+      }
+    }
+    if(Math.random() < dt*0.45){ // drop a mine
+      const nx = clamp(rand(arena.x+40, arena.x+arena.w-40), arena.x+40, arena.x+arena.w-40); const ny = clamp(rand(arena.y+40, arena.y+arena.h-40), arena.y+40, arena.y+arena.h-40);
+      // stationary ground mine
+      spawnBullet(nx, ny, 0,0, {color:'#ff8b8b', r:14, team:'enemy', life:7.5, dmg:28, ground:true, static:true});
+    }
+    boss.x += Math.cos(boss.timer*0.7)*8*dt*4;
+  }
+  else if(boss.phase === 4){
+    // Enraged: fast spirals + sweeping laser (air) + homing seekers
+    if(boss.attackTimer > 0.9){ boss.attackTimer=0; const shots=24; const base=boss.timer*8; for(let i=0;i<shots;i++){ const a=(i/shots)*Math.PI*2 + base*(i%2?1:-1); spawnBullet(boss.x+Math.cos(a)*boss.r, boss.y+Math.sin(a)*boss.r, Math.cos(a)*300, Math.sin(a)*300, {color:'#ffd1d1',r:6,team:'enemy',life:6,dmg:18,ground:false}); } SFX.beep(280,0.06,'sawtooth',0.06); }
+    if(Math.random() < dt*1.2){ // homing seeker
+      const angle = Math.random()*Math.PI*2; const s=140; spawnBullet(boss.x+Math.cos(angle)*boss.r, boss.y+Math.sin(angle)*boss.r, Math.cos(angle)*s, Math.sin(angle)*s, {color:'#ff7b7b',r:9,team:'enemy',life:9,dmg:26,homing:true,ground:false});
+    }
+    // sweeping laser: create a fast thin 'beam' bullet that crosses arena; it's air so jump won't help
+    if(Math.random() < dt*0.6){ const side = Math.random()<0.5? -1:1; const yy = clamp(rand(arena.y+30, arena.y+arena.h-30), arena.y+30, arena.y+arena.h-30); const dirx = side; const diry = 0; const sx = side>0? arena.x-30: arena.x+arena.w+30; spawnBullet(sx, yy, dirx*520, diry*520, {color:'rgba(255,220,180,0.95)',r:18,team:'enemy',life:3.2,dmg:34,ground:false}); SFX.beep(480,0.04,'square',0.04); }
+    boss.x += Math.sin(boss.timer*1.2)*12*dt*4;
+  }
+  boss.x = clamp(boss.x, arena.x + boss.r + arena.innerR, arena.x + arena.w - boss.r - arena.innerR);
+  boss.y = clamp(boss.y, arena.y + boss.r + arena.innerR, arena.y + arena.h - boss.r - arena.innerR);
+}
+
+function bulletsUpdate(dt){
+  for(let i=bullets.length-1;i>=0;i--){
+    const b = bullets[i]; b.age += dt; if(b.age > b.life){ bullets.splice(i,1); continue; }
+    if(b.homing && b.team==='enemy'){
+      const dx = player.x - b.x, dy = player.y - b.y; const L = Math.hypot(dx,dy)||1; const toX = dx/L, toY = dy/L;
+      const sp = Math.hypot(b.vx,b.vy) || 1; const blend = 0.07; const dirx = (b.vx/sp)*(1-blend) + toX*blend; const diry = (b.vy/sp)*(1-blend) + toY*blend; const nlen = Math.hypot(dirx,diry)||1; b.vx = dirx/nlen*sp; b.vy = diry/nlen*sp;
+    }
+    b.x += b.vx * dt; b.y += b.vy * dt;
+
+    if(!b.static){
+      if(b.x < arena.x + b.r + arena.innerR || b.x > arena.x + arena.w - b.r - arena.innerR){ if(b.team==='enemy') b.vx *= -0.6; else b.vx *= -0.8; }
+      if(b.y < arena.y + b.r + arena.innerR || b.y > arena.y + arena.h - b.r - arena.innerR){ if(b.team==='enemy') b.vy *= -0.6; else b.vy *= -0.8; }
+    }
+
+    // enemy bullets hit player: consider ground/air
+    if(b.team === 'enemy' && !player.dodging){
+      const dx = b.x - player.x, dy = b.y - player.y; const d = Math.hypot(dx,dy);
+      const hitIfGround = b.ground === true; const playerLow = player.z >= -8; // near ground when z is ~0
+      if(d < b.r + player.r){
+        if(hitIfGround && !playerLow){ // bullet is ground-only but player is mid-air -> miss
+        } else {
+          // take damage
+          player.hp -= b.dmg; for(let k=0;k<10;k++) spawnParticle(player.x, player.y, (Math.random()-0.5)*250, (Math.random()-0.5)*250, 0.6, 'rgba(255,120,120,0.12)'); SFX.beep(120,0.06,'sine',0.04); bullets.splice(i,1); continue;
+        }
+      }
+    }
+    // player bullets hit boss
+    if(b.team === 'player'){
+      const dx = b.x - boss.x, dy = b.y - boss.y; const d = Math.hypot(dx,dy);
+      if(d < b.r + boss.r){ boss.hp -= b.dmg; spawnParticle(b.x,b.y,(Math.random()-0.5)*60,(Math.random()-0.5)*60,0.9,'rgba(255,210,210,0.16)'); bullets.splice(i,1); SFX.beep(560,0.03,'triangle',0.02); continue; }
+    }
+
+    // mines: if static ground mines and player touches and player on ground
+    if(b.team==='enemy' && b.static && b.ground){ const d2 = Math.hypot(b.x-player.x, b.y-player.y); if(d2 < b.r + player.r && player.z >= -6){ player.hp -= b.dmg; SFX.beep(130,0.06,'sine',0.06); bullets.splice(i,1); for(let k=0;k<16;k++) spawnParticle(b.x,b.y,(Math.random()-0.5)*300,(Math.random()-0.5)*300,0.9,'rgba(255,160,160,0.18)'); continue; } }
+  }
+}
+
+function particlesUpdate(dt){ for(let i=particles.length-1;i>=0;i--){ const p=particles[i]; p.age+=dt; if(p.age>p.life) { particles.splice(i,1); continue;} p.x += p.vx*dt; p.y += p.vy*dt; p.vx *= 0.98; p.vy *= 0.98; } }
+
+function draw(){ ctx.clearRect(0,0,W,H);
+  // arena
+  ctx.save(); ctx.fillStyle='#071224'; ctx.fillRect(arena.x-6, arena.y-6, arena.w+12, arena.h+12); ctx.strokeStyle='rgba(255,255,255,0.04)'; ctx.lineWidth=2; ctx.strokeRect(arena.x-6, arena.y-6, arena.w+12, arena.h+12);
+  const grd = ctx.createLinearGradient(0,arena.y,0,arena.y+arena.h); grd.addColorStop(0,'#081728'); grd.addColorStop(1,'#05101a'); roundRect(ctx, arena.x, arena.y, arena.w, arena.h, 10); ctx.fillStyle=grd; ctx.fill(); ctx.restore();
+
+  // boss glow
+  ctx.save(); const bg = ctx.createRadialGradient(boss.x,boss.y, boss.r*0.2, boss.x,boss.y,boss.r*3); bg.addColorStop(0,'rgba(255,110,110,0.14)'); bg.addColorStop(1,'rgba(255,90,90,0)'); ctx.fillStyle=bg; ctx.beginPath(); ctx.arc(boss.x,boss.y,boss.r*3,0,Math.PI*2); ctx.fill();
+  // boss body
+  ctx.beginPath(); ctx.arc(boss.x,boss.y,boss.r,0,Math.PI*2); ctx.fillStyle='#ff6b6b'; ctx.fill(); ctx.beginPath(); ctx.arc(boss.x-14,boss.y-12,8,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill(); ctx.beginPath(); ctx.arc(boss.x+14,boss.y-12,8,0,Math.PI*2); ctx.fillStyle='#fff'; ctx.fill(); ctx.restore();
+
+  // bullets
+  for(const b of bullets){ ctx.save(); ctx.globalAlpha = clamp(1 - b.age/b.life, 0.12,1); ctx.beginPath(); if(b.color && b.color.startsWith('rgba')) ctx.fillStyle = b.color; else ctx.fillStyle = b.color; ctx.arc(b.x,b.y,b.r,0,Math.PI*2); ctx.fill(); ctx.restore(); }
+
+  // particles
+  for(const p of particles){ ctx.beginPath(); ctx.arc(p.x,p.y,4*(1 - p.age/p.life),0,Math.PI*2); ctx.fillStyle=p.col; ctx.fill(); }
+
+  // player shadow (on ground) scaled by z
+  ctx.save(); const shadowSize = player.r * (1 + Math.min(0.9, Math.abs(player.z)/40)); ctx.beginPath(); ctx.ellipse(player.x, player.y + 10, shadowSize*1.2, shadowSize*0.6, 0,0,Math.PI*2); ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fill(); ctx.restore();
+  // player body with slight vertical offset based on z
+  ctx.save(); const vert = -player.z; ctx.beginPath(); ctx.arc(player.x, player.y + vert, player.r, 0, Math.PI*2); ctx.fillStyle='#66e0a3'; ctx.fill(); if(player.dodging){ ctx.beginPath(); ctx.arc(player.x, player.y + vert, player.r*2.2,0,Math.PI*2); ctx.fillStyle='rgba(170,255,210,0.06)'; ctx.fill(); } ctx.restore();
+
+  // UI texts
+  ctx.save(); ctx.fillStyle='rgba(255,255,255,0.06)'; ctx.font='14px system-ui'; ctx.fillText('Arena: single-room boss fight (expanded)', arena.x+6, arena.y+18); ctx.restore();
+}
+function roundRect(ctx,x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+function update(ts){ if(!lastTime) lastTime = ts; const dt = Math.min(0.04,(ts-lastTime)/1000); lastTime = ts; if(gameState === 'playing'){
+    playerUpdate(dt); bossUpdate(dt); bulletsUpdate(dt); particlesUpdate(dt);
+    document.getElementById('bossBarFill').style.width = clamp(boss.hp/boss.maxHp,0,1)*100 + '%'; document.getElementById('playerBarFill').style.width = clamp(player.hp/player.maxHp,0,1)*100 + '%'; document.getElementById('playerHP').innerText = Math.max(0, Math.round(player.hp)); document.getElementById('playerZ').innerText = Math.round(-player.z);
+    if(boss.hp <= 0){ gameState = 'won'; SFX.beep(840,0.12,'sine',0.08); showOverlay('You Win!', 'Defeated the boss — glory is yours!', true); }
+    if(player.hp <= 0){ gameState = 'lost'; SFX.beep(120,0.6,'sine',0.08); showOverlay('You Lost', 'The boss proved too strong. Try again!', false); }
+  }
+  draw(); requestAnimationFrame(update);
+}
+
+function showOverlay(title, desc, won){ const o=document.getElementById('overlay'); o.innerHTML=''; const panel=document.createElement('div'); panel.className='panel'; panel.style.pointerEvents='auto'; const h=document.createElement('div'); h.style.fontSize='26px'; h.style.fontWeight=800; h.style.marginBottom='6px'; h.innerText=title; panel.appendChild(h); const p=document.createElement('div'); p.style.marginBottom='12px'; p.innerText=desc; panel.appendChild(p); const btn=document.createElement('button'); btn.innerText='Restart'; btn.onclick = ()=>{ resetGame(); o.innerHTML=''; gameState='playing'; }; panel.appendChild(btn); o.appendChild(panel); }
+function resetGame(){ player.x = W/2; player.y = H-130; player.hp = player.maxHp; player.dodging=false; player.shootCooldown=0; player.z = 0; player.vz = 0; player.onGround = true; boss.x = W/2; boss.y = 140; boss.hp = boss.maxHp; boss.phase = 1; boss.timer=0; boss.attackTimer=0; boss.state='idle'; bullets=[]; particles=[]; gameState='playing'; lastTime=0; }
+
+resetGame(); requestAnimationFrame(update);
+
+// touch support
+canvas.addEventListener('touchstart',(e)=>{ e.preventDefault(); const t=e.touches[0]; const r=canvas.getBoundingClientRect(); mouse.x=(t.clientX-r.left)*canvas.width/r.width; mouse.y=(t.clientY-r.top)*canvas.height/r.height; mouse.down=true; });
+canvas.addEventListener('touchend',(e)=>{ mouse.down=false; });
+
+</script>
+</body>
+</html>
